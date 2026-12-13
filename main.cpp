@@ -1,23 +1,44 @@
 #include "pipeline/LineFitPipeline.h"
-#include "pipeline/CurveFitPipeline.h"
-#include "pipeline/TimeQuadFitPipeline.h"
-#include "pipeline/PiecewiseQuadFitPipeline.h"
-#include "pipeline/WaldDpFitPipeline.h"
+#include "pipeline/PlaneFitPipeline.h"
+#include "utils/CsvReader.h"
 
 #include <exception>
 #include <iostream>
+#include <string>
+#include <vector>
 
-int main() {
+namespace {
+
+void printUsage() {
+    std::cerr << "用法:\n"
+              << "  least_squares.exe linefit  <csv>   # CSV 列: x,y\n"
+              << "  least_squares.exe planefit <csv>   # CSV 列: x,y,z\n";
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc != 3) {
+        printUsage();
+        return 2;
+    }
+
+    const std::string mode = argv[1];
+    const std::string csvPath = argv[2];
+
     try {
-        // runLineFitPipeline("label.xlsx", "L1", "X0", "Y0");
-        // runCurveFitPipeline("lab110.xlsx", "L1", "X0", "Y0");
-        // runTimeQuadFitPipeline("lab110.xlsx", "L1", "X0", "Y0", 0.001);
-        // runPiecewiseQuadFitPipeline("lab110.xlsx", "L1", "X0", "Y0", 0.001,
-        //                             10, 9, 12);
-        runPiecewiseQuadFitPipeline("lab110.xlsx", "L1", "X0", "Y0", 0.001,
-                                    10, 7, 13);  // 相邻段重合 3 点
-        // runWaldDpFitPipeline("lab110.xlsx", "L1", "X0", "Y0", 0.001,
-                            //  7, 6, 0, 0.05, 1.0e4, 1.0e4);
+        if (mode == "linefit") {
+            std::vector<std::vector<double>> columns;
+            readCsvColumns(csvPath, {"x", "y"}, columns);
+            runLineFitPipeline(columns[0], columns[1]);
+        } else if (mode == "planefit") {
+            std::vector<std::vector<double>> columns;
+            readCsvColumns(csvPath, {"x", "y", "z"}, columns);
+            runPlaneFitPipeline(columns[0], columns[1], columns[2]);
+        } else {
+            printUsage();
+            return 2;
+        }
     } catch (const std::exception& e) {
         std::cerr << "失败: " << e.what() << "\n";
         return 1;

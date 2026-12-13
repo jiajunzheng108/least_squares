@@ -1,0 +1,10 @@
+{
+    "python.defaultInterpreterPath": "${workspaceFolder}/.venv/Scripts/python.exe",
+    "python.analysis.extraPaths": [
+        "C:\\Users\\24516\\.kendryte\\k230_canmv_stubs\\957229d3e7a7d98c6e572b342c4210ec7241fd34"
+    ],
+    "python.analysis.stubPath": "C:\\Users\\24516\\.kendryte\\k230_canmv_pylance\\92d250ef79d704ae\\typings",
+    "python.analysis.diagnosticSeverityOverrides": {
+        "reportMissingModuleSource": "none"
+    }
+}

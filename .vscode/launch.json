@@ -1,15 +1,67 @@
 {
-    // 使用 IntelliSense 了解相关属性。 
-    // 悬停以查看现有属性的描述。
-    // 欲了解更多信息，请访问: https://go.microsoft.com/fwlink/?linkid=830387
     "version": "0.2.0",
     "configurations": [
         {
-            "name": "C/C++: g++.exe 调试活动文件",
+            "name": "LineFit (Python)",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/tools/run_fit.py",
+            "python": "${workspaceFolder}\\.venv\\Scripts\\python.exe",
+            "args": [
+                "linefit",
+                "--input",
+                "lab110.xlsx",
+                "--sheet",
+                "L1",
+                "--x",
+                "X0",
+                "--y",
+                "Y0"
+            ],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "justMyCode": true,
+            "env": {
+                "PYTHONIOENCODING": "utf-8"
+            },
+            "preLaunchTask": "C/C++: g++.exe 生成活动文件"
+        },
+        {
+            "name": "PlaneFit (Python)",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/tools/run_fit.py",
+            "python": "${workspaceFolder}\\.venv\\Scripts\\python.exe",
+            "args": [
+                "planefit",
+                "--input",
+                "consensus_lab110.xlsx",
+                "--sheet",
+                "L2",
+                "--x",
+                "X6",
+                "--y",
+                "Y6",
+                "--z",
+                "Z6"
+            ],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "justMyCode": true,
+            "env": {
+                "PYTHONIOENCODING": "utf-8"
+            },
+            "preLaunchTask": "C/C++: g++.exe 生成活动文件"
+        },
+        {
+            "name": "LineFit (C++)",
             "type": "cppdbg",
             "request": "launch",
             "program": "${workspaceFolder}\\least_squares.exe",
-            "args": [],
+            "args": [
+                "linefit",
+                "${workspaceFolder}\\data\\output\\debug_linefit.csv"
+            ],
             "stopAtEntry": false,
             "cwd": "${workspaceFolder}",
             "environment": [],
@@ -23,14 +75,17 @@
                     "ignoreFailures": true
                 }
             ],
-            "preLaunchTask": "C/C++: g++.exe 生成活动文件"
+            "preLaunchTask": "准备调试：LineFit"
         },
         {
-            "name": "C/C++: 运行（不编译）",
+            "name": "PlaneFit (C++)",
             "type": "cppdbg",
             "request": "launch",
             "program": "${workspaceFolder}\\least_squares.exe",
-            "args": [],
+            "args": [
+                "planefit",
+                "${workspaceFolder}\\data\\output\\debug_planefit.csv"
+            ],
             "stopAtEntry": false,
             "cwd": "${workspaceFolder}",
             "environment": [],
@@ -43,7 +98,8 @@
                     "text": "-enable-pretty-printing",
                     "ignoreFailures": true
                 }
-            ]
+            ],
+            "preLaunchTask": "准备调试：PlaneFit"
         }
     ]
 }

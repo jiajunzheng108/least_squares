@@ -1,56 +1,110 @@
-# 1、PiecewiseQuadFit（恒定步长+KKT调整）
+# 最小二乘拟合
 
-步长10个点，两段之间重合一点，每段先用分方向二次多项式拟合，再加上约束条件用KKT求出最终结果
+C++17 实现拟合算法，Python + openpyxl 负责 xlsx 表格读写：
 
-约束条件：段之间位置和速度不变
+```
+xlsx ──openpyxl──> tools/run_fit.py ──临时 CSV──> least_squares.exe <linefit|planefit>
+```
 
+目前保留 **LineFit（直线拟合）** 和 **PlaneFit（平面拟合）** 两种方法，结果打印到控制台。
 
-$$
-J(\theta) = \frac{1}{2} \left\| W^{1/2} (A\theta - b) \right\|^2
-$$
+## 依赖
 
+- C++17 编译器（本地使用 w64devkit GCC 14.2）
+- Python 3 + openpyxl
 
-W：权重矩阵
+项目使用 `.venv` 虚拟环境（已被 git 忽略）。首次使用：
 
-A：设计矩阵
+```bash
+python -m venv .venv
+.venv\Scripts\python -m pip install openpyxl
+```
 
-b：观测值
+VS Code 的调试配置与导出任务都已指向 `.venv/Scripts/python.exe`，无需依赖系统 PATH 中的 Python。
 
+## 1、LineFit（直线拟合）
 
-$$
-\begin{gather*}
-\min_{\theta} J(\theta) \quad \text{s.t.} \quad C\theta = 0 \\
-\\
-L(\theta, \lambda) = \frac{1}{2} \theta^T H \theta - g^T \theta + \lambda^T C \theta
-\end{gather*}
-$$
+- `uniformLineFit`：等步长联合优化。点序号作为自变量，同时估计起点、x 步长和直线参数，使各点到拟合直线上对应点的残差尽量均匀。
+- `orthogonalLineFit`：正交距离回归（总体最小二乘，同时考虑 x、y 方向残差）。
+- `orthogonalFitResidual`：先定方向，再直接计算各点到直线的垂直距离，不做均匀分布约束。
 
+结果包含斜率 `k`、截距 `b`、起始点 `Xb`、x 方向间隔 `d`、逐点拟合坐标 `xFit`/`yFit`、残差 `residual` 和残差平方和 `sse`。
 
-C：节点连续性约束
+## 2、PlaneFit（平面拟合）
 
-H = A^TWA
+用 SVD（one-sided Jacobi）对三维点做正交距离平面拟合，最小化各点到平面的正交距离平方和。结果包含：
 
-g = A*TWb
+- 质心 `(cx, cy, cz)`
+- 单位法向量 `(nx, ny, nz)`
+- 平面方程偏移 `d`（`n·p + d = 0`）
+- 三个奇异值 `sv1 >= sv2 >= sv3`
+- 残差平方和 `sse = sv3²` 及逐点残差
 
-# 2、WaldDpFit（Wald检验+动态规划+KKT调整）
+## 目录结构
 
-1、wald检验：由位置、速度和加速度驱动，选择左右局部轨迹差异较大的点作为切分点的候选点
+```
+include/core/        算法核心（LineFit、PlaneFit）
+include/pipeline/    流程封装（调用算法并打印结果）
+include/utils/       CSV 读取
+src/                 对应实现
+tools/run_fit.py     读取 xlsx、调用 C++ 程序
+main.cpp             命令行入口
+data/                输入/输出数据目录（不纳入 git）
+```
 
-2、动态规划：
+## 编译
 
+```bash
+g++ -std=c++17 -g -Iinclude main.cpp src/core/*.cpp src/pipeline/*.cpp src/utils/*.cpp -o least_squares.exe
+```
 
-$$
-dp[k][i][j] = \min_{h \lt i} \left\lbrace dp[k - 1][h][i] + \mathrm{SSR}_{i,j} + \mu_p \left( \frac{\left\| p_{h,i}^R - p_{i,j}^L \right\|}{s_p} \right)^2 + \mu_v \left( \frac{\left\| v_{h,i}^R - v_{i,j}^L \right\|}{s_v} \right)^2 \right\rbrace
-$$
+或在 VS Code 中按 `Ctrl+Shift+B` 执行默认构建任务（见 `.vscode/tasks.json`）。
 
+## 运行
 
-​	dp[k-1]\[h][i]：前(k-1)段的最小代价
+```bash
+python tools/run_fit.py linefit --input lab110.xlsx --sheet L1 --x X0 --y Y0
 
-​	SSR<sub>i,j</sub>：当前段独立拟合的残差平方和
+python tools/run_fit.py planefit --input consensus_lab110.xlsx --sheet L2 \
+    --x X6 --y Y6 --z Z6
+```
 
-​	位置惩罚：上一段右端与当前段左端的位置差
+可选参数：
 
-​	速度惩罚：上一段右端与当前段左端的速度差
+- `--header-row N`：表头所在行号，默认 1；
+- `--exe PATH`：C++ 可执行文件路径，默认项目根目录的 `least_squares.exe`。
 
-3、5%边际规则选分割点
+脚本只读取 xlsx，不会修改原文件；拟合结果只打印到控制台。
 
+也可以直接调用 C++ 程序（CSV 首行为表头）：
+
+```bash
+least_squares.exe linefit  input.csv   # CSV 列: x,y
+least_squares.exe planefit input.csv   # CSV 列: x,y,z
+```
+
+## VS Code 一键运行/调试
+
+打开 Run and Debug 面板，选择以下配置：
+
+| 配置 | 调试对象 | 说明 |
+|---|---|---|
+| `一键调试：LineFit (Python)` | `tools/run_fit.py` | 读取 `lab110.xlsx` / `L1` / `X0,Y0` |
+| `一键调试：PlaneFit (Python)` | `tools/run_fit.py` | 读取 `consensus_lab110.xlsx` / `L2` / `X6,Y6,Z6` |
+| `一键调试：LineFit (C++)` | `least_squares.exe` | 使用 `data/output/debug_linefit.csv` |
+| `一键调试：PlaneFit (C++)` | `least_squares.exe` | 使用 `data/output/debug_planefit.csv` |
+
+- **F5**：调试运行；**Ctrl+F5**：不调试运行。
+- Python 配置调试脚本层；C++ 作为子进程运行，不在 gdb 中。
+- C++ 配置的 `preLaunchTask` 会先构建，再执行“导出调试 CSV”任务生成输入文件，然后用 gdb 启动。
+- 调试 CSV 也手动生成：
+  ```bash
+  python tools/run_fit.py linefit --input lab110.xlsx --sheet L1 --x X0 --y Y0 \
+      --csv-out data/output/debug_linefit.csv --no-run
+  ```
+
+## 数据文件
+
+- `lab110.xlsx`、`label.xlsx`、`consensus_lab110.xlsx`：根目录下的原始数据
+- `data/input/`：输入数据（`data/` 已被 `.gitignore` 忽略）
+- `data/output/`：预留的输出目录
