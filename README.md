@@ -6,7 +6,10 @@ C++17 实现拟合算法，Python + openpyxl 负责 xlsx 表格读写：
 xlsx ──openpyxl──> tools/run_fit.py ──临时 CSV──> least_squares.exe <linefit|planefit>
 ```
 
-目前保留 **LineFit（直线拟合）** 和 **PlaneFit（平面拟合）** 两种方法，结果打印到控制台。
+目前包含两类用法：
+
+- 命令行算法：`linefit`（直线拟合）、`planefit`（平面拟合），结果打印到控制台；
+- 端到端流水线：`tools/run_pipeline.py` 读取 `data/input` 下的标注 xlsx，依次完成合并 σ 清洗（样本平均）和三次 B 样条节点选择/拟合，最终只在 `data/output/consensus.xlsx` 输出一个 Excel（工作表 `球心坐标`、`B样条拟合`，各 `X`、`Y` 两列）。
 
 ## 依赖
 
@@ -47,7 +50,8 @@ include/core/        算法核心（LineFit、PlaneFit）
 include/pipeline/    流程封装（调用算法并打印结果）
 include/utils/       CSV 读取
 src/                 对应实现
-tools/run_fit.py     读取 xlsx、调用 C++ 程序
+tools/run_fit.py     读取 xlsx、调用 C++ 程序（linefit / planefit）
+tools/run_pipeline.py 端到端流水线：样本平均 + B 样条拟合，输出单个 Excel
 main.cpp             命令行入口
 data/                输入/输出数据目录（不纳入 git）
 ```
@@ -59,6 +63,25 @@ g++ -std=c++17 -g -Iinclude main.cpp src/core/*.cpp src/pipeline/*.cpp src/utils
 ```
 
 或在 VS Code 中按 `Ctrl+Shift+B` 执行默认构建任务（见 `.vscode/tasks.json`）。
+
+## 端到端流水线（样本平均 + B 样条）
+
+```bash
+.venv/Scripts/python.exe tools/run_pipeline.py
+```
+
+可选参数：`--input-dir`（默认 `data/input`）、`--sheet L1`、`--x X0`、`--y Y0`、
+`--header-row 1`、`--sigma-k 3.0`、`--rule both|any`、`--step 10`、
+`--knots N`（强制 B 样条内部节点数，缺省按 RSS 拐点自动选择）、
+`--output data/output/consensus.xlsx`、`--exe PATH`。
+
+最终只生成一个 Excel：`data/output/consensus.xlsx`
+
+- 工作表 `球心坐标`：`X`、`Y` 两列，样本平均（合并 σ 清洗）后的数据点；
+- 工作表 `B样条拟合`：`X`、`Y` 两列，三次 B 样条拟合后的数据点。
+
+中间 CSV 只作为与 C++ 程序交换数据的临时文件，运行结束后自动删除，不再保留其他输出文件；
+σ、离群点、候选节点表等诊断信息打印到控制台。
 
 ## 运行
 
