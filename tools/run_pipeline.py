@@ -1,12 +1,24 @@
 #!/usr/bin/env python3
-"""端到端流水线：读取 data/input 下的标注 xlsx，依次完成
+"""端到端流水线：读取 data/input 下的标注 xlsx，一次完成
 
-1. 合并 σ 离群点清洗（样本平均）    -> C++ pooled-sigma
-2. 三次 B 样条节点选择与拟合         -> C++ bspline-select
+1. 合并 σ 离群点清洗（样本平均）：
+   - X0 / Y0（球心坐标）  -> C++ pooled-sigma
+   - X5 / Y5（logo 位置） -> C++ pooled-sigma
+   - L0 的 ΔX = X2 - X1、ΔY = Y2 - Y1 -> C++ pooled-sigma
+2. 三次 B 样条节点选择与拟合（基于球心坐标） -> C++ bspline-select
+3. logo 坐标与 B 样条拟合坐标作差
+4. 球半径：R = (meanΔX + meanΔY) / 4
 
 最终只在 data/output 下写出一个 Excel（默认 consensus.xlsx）：
   - 工作表「球心坐标」：X, Y 两列（样本平均后的点）
   - 工作表「B样条拟合」：X, Y 两列（B 样条拟合后的点）
+  - 工作表「logo坐标」：X0, Y0, X1, Y1 四列
+      X0/Y0 = logo 位置（X5/Y5）的样本平均
+      X1 = X0 - B样条拟合.X，Y1 = Y0 - B样条拟合.Y
+  - 工作表「平面拟合」：A/B 列为 R 列 111 个半径、Z1 列；
+      A113 用 Excel 公式 AVERAGE 求算术平均，Z1（B2:B112）用 Excel 公式
+      SQRT(R^2 - X1^2 - Y1^2) 计算；C/D 列写入 C++ PlanFit 的法向量
+      nx、ny、nz 与平面偏移 d（C 为标签，D 为数值，无表头行）
 
 C++ 程序与 Python 之间仍通过临时 CSV 交换数据（系统临时目录，运行后删除）。
 
@@ -32,16 +44,22 @@ except ImportError:
 
 SHEET_MEAN = "球心坐标"
 SHEET_FIT = "B样条拟合"
+SHEET_LOGO = "logo坐标"
+SHEET_RADIUS = "平面拟合"
+RADIUS_SOURCE_SHEET = "L0"
+RADIUS_COLUMNS = ("X1", "Y1", "X2", "Y2")
 
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        description="读取标注 xlsx，样本平均 + 三次 B 样条拟合，输出单个 Excel"
+        description="读取标注 xlsx，样本平均 + 三次 B 样条拟合 + logo 坐标作差 + 球半径，输出单个 Excel"
     )
     parser.add_argument("--input-dir", default="data/input", help="输入 xlsx 目录")
     parser.add_argument("--sheet", default="L1", help="输入工作表名")
-    parser.add_argument("--x", default="X0", help="x 列表头")
-    parser.add_argument("--y", default="Y0", help="y 列表头")
+    parser.add_argument("--x", default="X0", help="球心 x 列表头")
+    parser.add_argument("--y", default="Y0", help="球心 y 列表头")
+    parser.add_argument("--logo-x", default="X5", help="logo 位置 x 列表头")
+    parser.add_argument("--logo-y", default="Y5", help="logo 位置 y 列表头")
     parser.add_argument("--header-row", type=int, default=1, help="表头行号")
     parser.add_argument(
         "--sigma-k", type=float, default=3.0, help="合并 σ 判定阈值倍数"
@@ -76,13 +94,23 @@ def is_finite_number(value):
     )
 
 
-def read_sample(path, sheet_name, x_name, y_name, header_row):
-    """读取一个 xlsx 样本，返回 (校验信息, [(x, y), ...] 或 None)。"""
+def normalize_key(value):
+    """把序号规范为 int（整数值）或 float，便于跨表对齐。"""
+    number = float(value)
+    return int(number) if number.is_integer() else number
+
+
+def read_sample(path, sheet_name, column_names, header_row, key_column="序号"):
+    """读取一个 xlsx 样本的序号列与若干数值列。
+
+    返回 (校验信息, [(序号, (值...)), ...] 或 None)。
+    """
+    required = [key_column] + list(column_names)
     info = {
         "file": path.name,
+        "sheet": sheet_name,
         "has_sheet": False,
-        "has_x": False,
-        "has_y": False,
+        "missing": list(required),
         "points": 0,
         "skipped": 0,
         "error": "",
@@ -108,20 +136,25 @@ def read_sample(path, sheet_name, x_name, y_name, header_row):
         header = [
             str(value).strip() if value is not None else "" for value in header_values
         ]
-        info["has_x"] = x_name in header
-        info["has_y"] = y_name in header
-        if not (info["has_x"] and info["has_y"]):
-            info["error"] = f"缺少列 {x_name}/{y_name}"
+        info["missing"] = [name for name in required if name not in header]
+        if info["missing"]:
+            info["error"] = f"缺少列 {'/'.join(info['missing'])}"
             return info, None
 
-        x_index = header.index(x_name)
-        y_index = header.index(y_name)
+        indices = [header.index(name) for name in required]
         data = []
+        seen_keys = set()
         for row in rows:
-            x_value = row[x_index] if x_index < len(row) else None
-            y_value = row[y_index] if y_index < len(row) else None
-            if is_finite_number(x_value) and is_finite_number(y_value):
-                data.append((float(x_value), float(y_value)))
+            values = [
+                row[index] if index < len(row) else None for index in indices
+            ]
+            if all(is_finite_number(value) for value in values):
+                key = normalize_key(values[0])
+                if key in seen_keys:
+                    info["error"] = f"{sheet_name} 表序号重复: {key}"
+                    return info, None
+                seen_keys.add(key)
+                data.append((key, tuple(float(value) for value in values[1:])))
             elif any(value not in (None, "") for value in row):
                 info["skipped"] += 1
         info["points"] = len(data)
@@ -130,25 +163,41 @@ def read_sample(path, sheet_name, x_name, y_name, header_row):
         wb.close()
 
 
+def align_records(reference_seq, records, label):
+    """按基准文件序号顺序重排 [(序号, 值)]，并校验序号集合完全一致。"""
+    mapping = {}
+    for key, values in records:
+        if key in mapping:
+            raise SystemExit(f"{label}: 序号 {key} 重复")
+        mapping[key] = values
+    reference_set = set(reference_seq)
+    missing = [key for key in reference_seq if key not in mapping]
+    extra = [key for key in mapping if key not in reference_set]
+    if missing or extra:
+        raise SystemExit(
+            f"{label}: 序号与基准不一致（缺少 {missing[:5]}，多出 {extra[:5]}）"
+        )
+    return [mapping[key] for key in reference_seq]
+
+
 def print_validation(infos):
     print("[validation]")
     print(
-        f"{'file':<22} {'sheet':<6} {'X':<3} {'Y':<3} "
+        f"{'file':<22} {'sheet':<6} {'cols':<6} "
         f"{'points':>7} {'skipped':>8}  status"
     )
     for info in infos:
         ok = (
             info["has_sheet"]
-            and info["has_x"]
-            and info["has_y"]
+            and not info["missing"]
             and info["points"] > 0
+            and not info["error"]
         )
         status = "OK" if ok else f"FAIL: {info['error']}"
         print(
             f"{info['file']:<22} "
             f"{'Y' if info['has_sheet'] else 'N':<6} "
-            f"{'Y' if info['has_x'] else 'N':<3} "
-            f"{'Y' if info['has_y'] else 'N':<3} "
+            f"{'OK' if not info['missing'] else 'MISS':<6} "
             f"{info['points']:>7} {info['skipped']:>8}  {status}"
         )
 
@@ -174,6 +223,29 @@ def write_xy_csv(path, points):
         writer.writerow(["x", "y"])
         for x_value, y_value in points:
             writer.writerow([repr(x_value), repr(y_value)])
+
+
+def write_xyz_csv(path, points):
+    """写 C++ planefit 需要的 x,y,z CSV。"""
+    with open(path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["x", "y", "z"])
+        for x_value, y_value, z_value in points:
+            writer.writerow([repr(x_value), repr(y_value), repr(z_value)])
+
+
+def read_plane_fit_result(path):
+    """读取 C++ planefit 写出的单行结果 CSV（全精度）。"""
+    with open(path, newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        required = {"nx", "ny", "nz", "d"}
+        if not required.issubset(set(reader.fieldnames or [])):
+            raise SystemExit(f"planefit 结果 CSV 缺少列: {required}")
+        rows = list(reader)
+    if len(rows) != 1:
+        raise SystemExit(f"planefit 结果 CSV 行数应为 1，实际 {len(rows)}")
+    row = rows[0]
+    return {name: float(row[name]) for name in ("nx", "ny", "nz", "d")}
 
 
 def read_pooled_result(path, expected_count):
@@ -208,8 +280,32 @@ def read_fitted(path, expected_count):
     return fits
 
 
-def write_workbook(path, mean_points, fit_points):
-    """只写一个 xlsx：球心坐标（X,Y） + B样条拟合（X,Y）。"""
+def run_pooled_sigma(exe, samples, point_count, sigma_k, rule, temp_paths):
+    """对 samples[point] 做合并 σ 清洗与样本平均，返回逐点平均 (x0, y0)。"""
+    long_csv = write_long_csv(samples)
+    temp_paths.append(long_csv)
+    result_csv = write_temp_file(prefix="pooled_sigma_out_")
+    temp_paths.append(result_csv)
+    run_exe(
+        exe,
+        [
+            "pooled-sigma",
+            long_csv,
+            result_csv,
+            "--k",
+            str(sigma_k),
+            "--rule",
+            rule,
+        ],
+    )
+    return read_pooled_result(result_csv, point_count)
+
+
+def write_workbook(path, mean_points, fit_points, logo_points, radii, plane_fit):
+    """只写一个 xlsx：球心坐标、B样条拟合、logo坐标、平面拟合（R/Z1 与法向量）。"""
+    if not (len(mean_points) == len(fit_points) == len(logo_points) == len(radii)):
+        raise SystemExit("写出 Excel 失败：各表点数不一致")
+
     wb = Workbook()
     ws_mean = wb.active
     ws_mean.title = SHEET_MEAN
@@ -221,6 +317,45 @@ def write_workbook(path, mean_points, fit_points):
     ws_fit.append(["X", "Y"])
     for x_value, y_value in fit_points:
         ws_fit.append([x_value, y_value])
+
+    ws_logo = wb.create_sheet(SHEET_LOGO)
+    ws_logo.append(["X0", "Y0", "X1", "Y1"])
+    for (logo_x, logo_y), (fit_x, fit_y) in zip(logo_points, fit_points):
+        ws_logo.append(
+            [logo_x, logo_y, logo_x - fit_x, logo_y - fit_y]
+        )
+
+    ws_radius = wb.create_sheet(SHEET_RADIUS)
+    ws_radius.append(["R", "Z1"])
+    for radius in radii:
+        ws_radius.append([radius])
+    last_data_row = len(radii) + 1
+    mean_row = last_data_row + 1
+    ws_radius.cell(
+        row=mean_row,
+        column=1,
+        value=f"=AVERAGE(A2:A{last_data_row})",
+    )
+    for row in range(2, last_data_row + 1):
+        ws_radius.cell(
+            row=row,
+            column=2,
+            value=(
+                f"=SQRT($A${mean_row}^2"
+                f"-'{SHEET_LOGO}'!C{row}^2"
+                f"-'{SHEET_LOGO}'!D{row}^2)"
+            ),
+        )
+
+    # C/D 列：PlaneFit 法向量与平面偏移 d（C 标签，D 数值，无表头行）
+    ws_radius["C1"] = "nx"
+    ws_radius["D1"] = plane_fit["nx"]
+    ws_radius["C2"] = "ny"
+    ws_radius["D2"] = plane_fit["ny"]
+    ws_radius["C3"] = "nz"
+    ws_radius["D3"] = plane_fit["nz"]
+    ws_radius["C4"] = "d"
+    ws_radius["D4"] = plane_fit["d"]
 
     output = Path(path)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -252,67 +387,88 @@ def main():
     if not files:
         sys.exit(f"目录中没有 xlsx 文件: {input_dir}")
 
-    # 1. 校验并读取各样本文件
+    l1_columns = [args.x, args.y, args.logo_x, args.logo_y]
+
+    # 1. 校验并读取各样本文件（球心 X0/Y0 + logo X5/Y5，以及 L0 的 X1/Y1/X2/Y2）
     infos = []
-    samples = []
+    radius_infos = []
+    sample_records = []
+    radius_records = []
     for path in files:
-        info, data = read_sample(path, args.sheet, args.x, args.y, args.header_row)
+        info, data = read_sample(path, args.sheet, l1_columns, args.header_row)
+        radius_info, radius_data = read_sample(
+            path, RADIUS_SOURCE_SHEET, RADIUS_COLUMNS, args.header_row
+        )
         infos.append(info)
-        samples.append(data)
+        radius_infos.append(radius_info)
+        sample_records.append(data)
+        radius_records.append(radius_data)
 
     print_validation(infos)
+    print(
+        f"[validation] 半径输入（{RADIUS_SOURCE_SHEET}: "
+        f"{'/'.join(RADIUS_COLUMNS)}）"
+    )
+    print_validation(radius_infos)
     sys.stdout.flush()
 
     failures = [
-        info["file"]
-        for info in infos
+        f"{info['file']}[{info['sheet']}]"
+        for info in infos + radius_infos
         if not (
             info["has_sheet"]
-            and info["has_x"]
-            and info["has_y"]
+            and not info["missing"]
             and info["points"] > 0
+            and not info["error"]
         )
     ]
     if failures:
         sys.exit(f"校验失败: {', '.join(failures)}")
-
-    point_counts = {info["points"] for info in infos}
-    if len(point_counts) != 1:
-        detail = ", ".join(
-            f"{info['file']}={info['points']}" for info in infos
-        )
-        sys.exit(f"各文件有效点数不一致: {detail}")
-    point_count = point_counts.pop()
     if len(files) < 2:
         sys.exit("样本数少于 2，无法估计合并 σ")
 
+    reference_seq = [key for key, _ in sample_records[0]]
+    point_count = len(reference_seq)
+    aligned_samples = [
+        align_records(reference_seq, records, f"{files[j].name}[{args.sheet}]")
+        for j, records in enumerate(sample_records)
+    ]
+    aligned_radius = [
+        align_records(
+            reference_seq, records, f"{files[j].name}[{RADIUS_SOURCE_SHEET}]"
+        )
+        for j, records in enumerate(radius_records)
+    ]
+
+    mean_samples = [
+        [(values[0], values[1]) for values in rows] for rows in aligned_samples
+    ]
+    logo_samples = [
+        [(values[2], values[3]) for values in rows] for rows in aligned_samples
+    ]
+    # 球半径输入：ΔX = X2 - X1, ΔY = Y2 - Y1（两通道联合做合并 σ 清洗）
+    radius_samples = [
+        [(x2 - x1, y2 - y1) for x1, y1, x2, y2 in rows]
+        for rows in aligned_radius
+    ]
+
     temp_paths = []
     try:
-        # 2. 合并 σ 清洗 -> 样本平均点
-        long_csv = write_long_csv(samples)
-        temp_paths.append(long_csv)
-        fd, result_name = tempfile.mkstemp(
-            prefix="pooled_sigma_out_", suffix=".csv", text=True
+        # 2. 合并 σ 清洗 -> 球心样本平均点、logo 样本平均点、半径两通道均值
+        mean_points = run_pooled_sigma(
+            exe, mean_samples, point_count, args.sigma_k, args.rule, temp_paths
         )
-        os.close(fd)
-        result_csv = result_name
-        temp_paths.append(result_csv)
-
-        run_exe(
-            exe,
-            [
-                "pooled-sigma",
-                long_csv,
-                result_csv,
-                "--k",
-                str(args.sigma_k),
-                "--rule",
-                args.rule,
-            ],
+        logo_points = run_pooled_sigma(
+            exe, logo_samples, point_count, args.sigma_k, args.rule, temp_paths
         )
-        mean_points = read_pooled_result(result_csv, point_count)
+        radius_channels = run_pooled_sigma(
+            exe, radius_samples, point_count, args.sigma_k, args.rule, temp_paths
+        )
+        radii = [
+            (mean_dx + mean_dy) / 4.0 for mean_dx, mean_dy in radius_channels
+        ]
 
-        # 3. 三次 B 样条节点选择与拟合 -> 拟合点
+        # 3. 三次 B 样条节点选择与拟合（基于球心坐标） -> 拟合点
         bspline_in = write_temp_file(prefix="bspline_in_")
         temp_paths.append(bspline_in)
         write_xy_csv(bspline_in, mean_points)
@@ -334,11 +490,41 @@ def main():
         run_exe(exe, bspline_args)
         fit_points = read_fitted(fitted_csv, point_count)
 
-        # 4. 写出最终 Excel
-        output = write_workbook(args.output, mean_points, fit_points)
+        # 4. 球面三维点 (X1, Y1, Z1) -> C++ PlaneFit 拟合平面，取法向量与偏移 d
+        mean_radius = sum(radii) / len(radii)
+        plane_points = []
+        for (logo_x, logo_y), (fit_x, fit_y) in zip(logo_points, fit_points):
+            x1 = logo_x - fit_x
+            y1 = logo_y - fit_y
+            radicand = mean_radius * mean_radius - x1 * x1 - y1 * y1
+            if radicand < 0.0:
+                raise SystemExit(
+                    f"Z1 计算出现负数（R^2 - X1^2 - Y1^2 = {radicand:.6g}），无法开根号"
+                )
+            plane_points.append((x1, y1, math.sqrt(radicand)))
+
+        plane_in = write_temp_file(prefix="planefit_in_")
+        temp_paths.append(plane_in)
+        write_xyz_csv(plane_in, plane_points)
+        plane_out = write_temp_file(prefix="planefit_out_")
+        temp_paths.append(plane_out)
+        run_exe(exe, ["planefit", plane_in, plane_out])
+        plane_fit = read_plane_fit_result(plane_out)
+        print(
+            f"[planefit] normal=({plane_fit['nx']:.12g}, "
+            f"{plane_fit['ny']:.12g}, {plane_fit['nz']:.12g}) "
+            f"d={plane_fit['d']:.12g}"
+        )
+
+        # 5. 写出最终 Excel（球心、B样条、logo坐标、平面拟合）
+        output = write_workbook(
+            args.output, mean_points, fit_points, logo_points, radii, plane_fit
+        )
         print(
             f"[write] {output}: 工作表「{SHEET_MEAN}」{point_count} 行, "
-            f"「{SHEET_FIT}」{point_count} 行"
+            f"「{SHEET_FIT}」{point_count} 行, "
+            f"「{SHEET_LOGO}」{point_count} 行 (X0,Y0,X1,Y1), "
+            f"「{SHEET_RADIUS}」{point_count} 行 (R, Z1, C/D 法向量 nx,ny,nz,d)"
         )
     finally:
         for temp_path in temp_paths:

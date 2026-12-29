@@ -15,7 +15,7 @@ namespace {
 void printUsage() {
     std::cerr << "用法:\n"
               << "  least_squares.exe linefit  <csv>   # CSV 列: x,y\n"
-              << "  least_squares.exe planefit <csv>   # CSV 列: x,y,z\n"
+              << "  least_squares.exe planefit <csv> [result.csv]   # CSV 列: x,y,z；可选 result.csv 写全精度结果\n"
               << "  least_squares.exe pooled-sigma <input.csv> <output.csv> "
                  "[--k 3.0] [--rule both|any]\n"
               << "      input.csv  列: point,sample,x,y\n"
@@ -36,21 +36,23 @@ int main(int argc, char** argv) {
     const std::string mode = argv[1];
 
     try {
-        if (mode == "linefit" || mode == "planefit") {
+        if (mode == "linefit") {
             if (argc != 3) {
                 printUsage();
                 return 2;
             }
-            const std::string csvPath = argv[2];
-            if (mode == "linefit") {
-                std::vector<std::vector<double>> columns;
-                readCsvColumns(csvPath, {"x", "y"}, columns);
-                runLineFitPipeline(columns[0], columns[1]);
-            } else {
-                std::vector<std::vector<double>> columns;
-                readCsvColumns(csvPath, {"x", "y", "z"}, columns);
-                runPlaneFitPipeline(columns[0], columns[1], columns[2]);
+            std::vector<std::vector<double>> columns;
+            readCsvColumns(argv[2], {"x", "y"}, columns);
+            runLineFitPipeline(columns[0], columns[1]);
+        } else if (mode == "planefit") {
+            if (argc != 3 && argc != 4) {
+                printUsage();
+                return 2;
             }
+            std::vector<std::vector<double>> columns;
+            readCsvColumns(argv[2], {"x", "y", "z"}, columns);
+            const std::string outputCsv = (argc == 4) ? argv[3] : "";
+            runPlaneFitPipeline(columns[0], columns[1], columns[2], outputCsv);
         } else if (mode == "pooled-sigma") {
             if (argc < 4) {
                 printUsage();
