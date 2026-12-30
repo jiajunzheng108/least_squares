@@ -8,6 +8,8 @@
 2. 三次 B 样条节点选择与拟合（基于球心坐标） -> C++ bspline-select
 3. logo 坐标与 B 样条拟合坐标作差
 4. 球半径：R = (meanΔX + meanΔY) / 4
+5. 平面拟合（C++ planefit）后用最小旋转把法向量对齐 +Y（C++ rotate），
+   输出旋转后点坐标
 
 最终只在 data/output 下写出一个 Excel（默认 consensus.xlsx）：
   - 工作表「球心坐标」：X, Y 两列（样本平均后的点）
@@ -19,6 +21,11 @@
       A113 用 Excel 公式 AVERAGE 求算术平均，Z1（B2:B112）用 Excel 公式
       SQRT(R^2 - X1^2 - Y1^2) 计算；C/D 列写入 C++ PlanFit 的法向量
       nx、ny、nz 与平面偏移 d（C 为标签，D 为数值，无表头行）
+  - 工作表「坐标旋转」：X0/Y0/Z0 三列 111 行，用 Excel 公式引用本表
+      右侧 F1:H3 的旋转矩阵 R（C++ rotate 算出）与 logo坐标!C/D、
+      平面拟合!B 的 Z1；右侧 E~ 列同时写入 kx,ky,kz 与旋转角 θ；
+      J/K 列（I 列留空）先旋转角（J）再俯仰角（K），Excel 公式：
+      J = 主值 [0,360) 的 MOD(ATAN2)+ 按点序 ±180° 连续展开；K = DEGREES(ASIN(Y0/R))
 
 C++ 程序与 Python 之间仍通过临时 CSV 交换数据（系统临时目录，运行后删除）。
 
@@ -46,6 +53,11 @@ SHEET_MEAN = "球心坐标"
 SHEET_FIT = "B样条拟合"
 SHEET_LOGO = "logo坐标"
 SHEET_RADIUS = "平面拟合"
+SHEET_ROTATE = "坐标旋转"
+ROTATION_PARAM_KEYS = (
+    "kx", "ky", "kz", "angle_rad", "angle_deg",
+    "r11", "r12", "r13", "r21", "r22", "r23", "r31", "r32", "r33",
+)
 RADIUS_SOURCE_SHEET = "L0"
 RADIUS_COLUMNS = ("X1", "Y1", "X2", "Y2")
 
@@ -248,6 +260,65 @@ def read_plane_fit_result(path):
     return {name: float(row[name]) for name in ("nx", "ny", "nz", "d")}
 
 
+def read_rotated_result(path, expected_count):
+    """读取 C++ rotate 写出的 CSV（旋转后坐标 + 球面俯仰角 / 旋转角）。"""
+    points = []
+    with open(path, newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        required = {
+            "x_rot", "y_rot", "z_rot",
+            "pitch_deg", "rotation_deg", "rotation_unwrapped_deg",
+        }
+        if not required.issubset(set(reader.fieldnames or [])):
+            raise SystemExit(f"rotate 输出 CSV 缺少列: {required}")
+        for row in reader:
+            points.append((
+                float(row["x_rot"]),
+                float(row["y_rot"]),
+                float(row["z_rot"]),
+                float(row["pitch_deg"]),
+                float(row["rotation_deg"]),
+                float(row["rotation_unwrapped_deg"]),
+            ))
+    if len(points) != expected_count:
+        raise SystemExit(
+            f"rotate 输出点数 {len(points)} 与输入点数 {expected_count} 不一致"
+        )
+    return points
+
+
+def compute_spherical_angles(rotated_points, radius):
+    """独立复算球面俯仰角与旋转角（主值 + 按点序 ±180° 连续展开）。"""
+    if not (radius > 0.0):
+        raise SystemExit("球半径必须大于 0")
+    angles = []
+    for xr, yr, zr in rotated_points:
+        ratio = max(-1.0, min(1.0, yr / radius))
+        pitch = math.degrees(math.asin(ratio))
+        if abs(xr) <= 1e-15 and abs(zr) <= 1e-15:
+            rotation = 0.0
+        else:
+            rotation = math.degrees(math.atan2(-zr, xr)) % 360.0
+        angles.append([pitch, rotation, rotation])
+    for i in range(1, len(angles)):
+        delta = (angles[i][1] - angles[i - 1][1] + 180.0) % 360.0 - 180.0
+        angles[i][2] = angles[i - 1][2] + delta
+    return angles
+
+
+def read_rotation_result(path):
+    """读取 C++ rotate 写出的单行旋转参数 CSV（k、θ 与 3×3 矩阵 R）。"""
+    with open(path, newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        required = set(ROTATION_PARAM_KEYS)
+        if not required.issubset(set(reader.fieldnames or [])):
+            raise SystemExit(f"rotate 参数 CSV 缺少列: {required}")
+        rows = list(reader)
+    if len(rows) != 1:
+        raise SystemExit(f"rotate 参数 CSV 行数应为 1，实际 {len(rows)}")
+    return {name: float(rows[0][name]) for name in ROTATION_PARAM_KEYS}
+
+
 def read_pooled_result(path, expected_count):
     points = []
     with open(path, newline="", encoding="utf-8") as handle:
@@ -301,8 +372,10 @@ def run_pooled_sigma(exe, samples, point_count, sigma_k, rule, temp_paths):
     return read_pooled_result(result_csv, point_count)
 
 
-def write_workbook(path, mean_points, fit_points, logo_points, radii, plane_fit):
-    """只写一个 xlsx：球心坐标、B样条拟合、logo坐标、平面拟合（R/Z1 与法向量）。"""
+def write_workbook(
+    path, mean_points, fit_points, logo_points, radii, plane_fit, rotation
+):
+    """写一个 xlsx：球心坐标、B样条拟合、logo坐标、平面拟合、坐标旋转。"""
     if not (len(mean_points) == len(fit_points) == len(logo_points) == len(radii)):
         raise SystemExit("写出 Excel 失败：各表点数不一致")
 
@@ -356,6 +429,67 @@ def write_workbook(path, mean_points, fit_points, logo_points, radii, plane_fit)
     ws_radius["D3"] = plane_fit["nz"]
     ws_radius["C4"] = "d"
     ws_radius["D4"] = plane_fit["d"]
+
+    # 新表「坐标旋转」：X0/Y0/Z0 为 Excel 公式（引用右侧 F1:H3 的 R），
+    # 右侧 E~ 列写入 C++ rotate 算出的旋转矩阵、轴与角
+    ws_rot = wb.create_sheet(SHEET_ROTATE)
+    ws_rot.append(["X0", "Y0", "Z0"])
+    for row in range(2, last_data_row + 1):
+        for column, matrix_row in ((1, 1), (2, 2), (3, 3)):
+            ws_rot.cell(
+                row=row,
+                column=column,
+                value=(
+                    f"=$F${matrix_row}*'{SHEET_LOGO}'!C{row}"
+                    f"+$G${matrix_row}*'{SHEET_LOGO}'!D{row}"
+                    f"+$H${matrix_row}*'{SHEET_RADIUS}'!B{row}"
+                ),
+            )
+    ws_rot["E1"] = "旋转矩阵 R"
+    for i in range(3):
+        for j in range(3):
+            ws_rot.cell(
+                row=1 + i,
+                column=6 + j,
+                value=rotation[f"r{i + 1}{j + 1}"],
+            )
+    ws_rot["E5"] = "旋转轴 k"
+    ws_rot["F5"] = rotation["kx"]
+    ws_rot["G5"] = rotation["ky"]
+    ws_rot["H5"] = rotation["kz"]
+    ws_rot["E6"] = "旋转角 θ (deg)"
+    ws_rot["F6"] = rotation["angle_deg"]
+    ws_rot["E7"] = "旋转角 θ (rad)"
+    ws_rot["F7"] = rotation["angle_rad"]
+
+    # J/K 列（与 A~H 空一列 I）：先旋转角（J）、再俯仰角（K），用 Excel 公式引用 A/B/C 列
+    #   旋转角 J：J2 = MOD(DEGREES(ATAN2(x', -z'))+360, 360)（主值 [0,360)）
+    #             J{r} = J{r-1} + MOD(DEGREES(ATAN2(x', -z')) - J{r-1} + 180, 360) - 180
+    #             （按点序 ±180° 连续展开）
+    #   俯仰角 K：DEGREES(ASIN(y' / R))，R 取「平面拟合」A113 平均半径
+    ws_rot["J1"] = "旋转角"
+    ws_rot["K1"] = "俯仰角"
+    for row in range(2, last_data_row + 1):
+        if row == 2:
+            ws_rot.cell(
+                row=row,
+                column=10,
+                value=f"=MOD(DEGREES(ATAN2(A{row},-C{row}))+360,360)",
+            )
+        else:
+            ws_rot.cell(
+                row=row,
+                column=10,
+                value=(
+                    f"=J{row - 1}+MOD(DEGREES(ATAN2(A{row},-C{row}))"
+                    f"-J{row - 1}+180,360)-180"
+                ),
+            )
+        ws_rot.cell(
+            row=row,
+            column=11,
+            value=f"=DEGREES(ASIN(B{row}/'{SHEET_RADIUS}'!$A${mean_row}))",
+        )
 
     output = Path(path)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -516,15 +650,92 @@ def main():
             f"d={plane_fit['d']:.12g}"
         )
 
-        # 5. 写出最终 Excel（球心、B样条、logo坐标、平面拟合）
+        # 5. 坐标旋转：最小旋转把法向量对齐 +Y（绕原点），用同一批 111 个点
+        rotate_in = write_temp_file(prefix="rotate_in_")
+        temp_paths.append(rotate_in)
+        write_xyz_csv(rotate_in, plane_points)
+        rotate_out = write_temp_file(prefix="rotate_out_")
+        temp_paths.append(rotate_out)
+        rotation_out = write_temp_file(prefix="rotate_params_")
+        temp_paths.append(rotation_out)
+        run_exe(
+            exe,
+            [
+                "rotate",
+                rotate_in,
+                plane_out,
+                rotate_out,
+                rotation_out,
+                "--radius",
+                repr(mean_radius),
+            ],
+        )
+        rotated_rows = read_rotated_result(rotate_out, point_count)
+        rotated_points = [row[:3] for row in rotated_rows]
+        rotation = read_rotation_result(rotation_out)
+
+        # 一致性校验：用 C++ 输出的 R 重算一遍，应与 C++ 旋转后坐标一致
+        check_diff = 0.0
+        for (x1, y1, z1), (xr, yr, zr) in zip(plane_points, rotated_points):
+            ex = (
+                rotation["r11"] * x1
+                + rotation["r12"] * y1
+                + rotation["r13"] * z1
+            )
+            ey = (
+                rotation["r21"] * x1
+                + rotation["r22"] * y1
+                + rotation["r23"] * z1
+            )
+            ez = (
+                rotation["r31"] * x1
+                + rotation["r32"] * y1
+                + rotation["r33"] * z1
+            )
+            check_diff = max(check_diff, abs(ex - xr), abs(ey - yr), abs(ez - zr))
+        print(
+            f"[rotate] k=({rotation['kx']:.12g}, "
+            f"{rotation['ky']:.12g}, {rotation['kz']:.12g}) "
+            f"theta={rotation['angle_deg']:.9f} deg, "
+            f"R 复核最大差={check_diff:.3g}"
+        )
+
+        # 球面两角独立复算核对（俯仰角、旋转角主值、连续展开值，容差 1e-9）
+        expected_angles = compute_spherical_angles(rotated_points, mean_radius)
+        angle_diff = 0.0
+        for row, expected in zip(rotated_rows, expected_angles):
+            for index in range(3):
+                angle_diff = max(angle_diff, abs(row[3 + index] - expected[index]))
+        if angle_diff > 1e-9:
+            raise SystemExit(f"球面两角复核失败：最大差 {angle_diff:.6g}")
+        pitches = [row[3] for row in rotated_rows]
+        rotations = [row[4] for row in rotated_rows]
+        unwrapped = [row[5] for row in rotated_rows]
+        print(
+            f"[angles] radius={mean_radius:.12g}, "
+            f"pitch=[{min(pitches):.6f}, {max(pitches):.6f}] deg, "
+            f"rotation=[{min(rotations):.6f}, {max(rotations):.6f}] deg, "
+            f"unwrapped=[{unwrapped[0]:.6f}, {unwrapped[-1]:.6f}] deg, "
+            f"独立复算最大差={angle_diff:.3g}"
+        )
+
+        # 6. 写出最终 Excel（球心、B样条、logo坐标、平面拟合、坐标旋转）
         output = write_workbook(
-            args.output, mean_points, fit_points, logo_points, radii, plane_fit
+            args.output,
+            mean_points,
+            fit_points,
+            logo_points,
+            radii,
+            plane_fit,
+            rotation,
         )
         print(
             f"[write] {output}: 工作表「{SHEET_MEAN}」{point_count} 行, "
             f"「{SHEET_FIT}」{point_count} 行, "
             f"「{SHEET_LOGO}」{point_count} 行 (X0,Y0,X1,Y1), "
-            f"「{SHEET_RADIUS}」{point_count} 行 (R, Z1, C/D 法向量 nx,ny,nz,d)"
+            f"「{SHEET_RADIUS}」{point_count} 行 (R, Z1, C/D 法向量 nx,ny,nz,d), "
+            f"「{SHEET_ROTATE}」{point_count} 行 (X0,Y0,Z0 公式 + 右侧 R 辅助块 + "
+            f"J/K 列旋转角/俯仰角公式)"
         )
     finally:
         for temp_path in temp_paths:

@@ -8,8 +8,8 @@ xlsx ──openpyxl──> tools/run_fit.py ──临时 CSV──> least_square
 
 目前包含两类用法：
 
-- 命令行算法：`linefit`（直线拟合）、`planefit`（平面拟合），结果打印到控制台（`planefit` 可选输出全精度结果 CSV）；
-- 端到端流水线：`tools/run_pipeline.py` 读取 `data/input` 下的标注 xlsx，依次完成合并 σ 清洗（球心 `X0/Y0`、logo `X5/Y5` 与 `L0` 的 `ΔX/ΔY` 样本平均）、三次 B 样条节点选择/拟合、logo 坐标与拟合坐标作差、球半径与 Z1 计算、PlaneFit 平面拟合，最终只在 `data/output/consensus.xlsx` 输出一个 Excel（工作表 `球心坐标`、`B样条拟合`、`logo坐标`、`平面拟合`）。
+- 命令行算法：`linefit`（直线拟合）、`planefit`（平面拟合）、`rotate`（最小旋转，把平面法向量对齐 +Y）、`pooled-sigma`、`bspline-select`，结果打印到控制台（`planefit` / `rotate` 可选输出全精度 CSV）；
+- 端到端流水线：`tools/run_pipeline.py` 读取 `data/input` 下的标注 xlsx，依次完成合并 σ 清洗（球心 `X0/Y0`、logo `X5/Y5` 与 `L0` 的 `ΔX/ΔY` 样本平均）、三次 B 样条节点选择/拟合、logo 坐标与拟合坐标作差、球半径与 Z1 计算、PlaneFit 平面拟合、最小旋转坐标变换，最终只在 `data/output/consensus.xlsx` 输出一个 Excel（工作表 `球心坐标`、`B样条拟合`、`logo坐标`、`平面拟合`、`坐标旋转`）。
 
 ## 依赖
 
@@ -43,6 +43,24 @@ VS Code 的调试配置与导出任务都已指向 `.venv/Scripts/python.exe`，
 - 三个奇异值 `sv1 >= sv2 >= sv3`
 - 残差平方和 `sse = sv3²` 及逐点残差
 
+## 3、CoordinateRotation（坐标旋转）
+
+用最小旋转（Rodrigues）把平面单位法向量 `n` 转到全局 `+Y` 轴 `(0, 1, 0)`，绕原点、不平移，
+对每个三维点做 `p' = R p`：
+
+- 旋转轴 `k = (n × e_y) / ‖n × e_y‖`
+- 旋转角 `θ = atan2(‖n × e_y‖, n·e_y)`
+- `R = I + sinθ·[k]× + (1 − cosθ)·[k]×²`（自检 `R·n = e_y`、`det R = 1`）
+- 退化：`n ≈ +Y` 时 `R = I`；`n ≈ −Y` 时固定取绕 `+X` 轴 180°
+- 结果包含轴、角、3×3 矩阵 `R` 与所有旋转后点 `(x', y', z')`；当前数据 `θ = 91.4338°`，
+  拟合平面变为 `y' = −d = 42.7319`（水平线）
+- 球面两角（`SphericalAngleConverter`，点在半径 `R` 的球面上）：
+  - 俯仰角 `pitch = asin(y' / R)`（度，范围 [-90°, 90°]，`asin` 参数夹紧到 [-1, 1]）；
+  - 旋转角 `rotation = atan2(-z', x')`（右手绕 `+Y` 轴、从 `+X'` 起，主值 `[0°, 360°)`）；
+  - 连续展开 `rotationUnwrapped`：首点取主值，之后逐点累加相邻主值差并把差规约到
+    `(-180°, 180°]`（与 Excel 公式 `MOD(·+180,360)-180` 一致）；
+  - `R <= 0` 时构造报错；极点处（`x'≈0` 且 `z'≈0`）旋转角取 0
+
 ## 目录结构
 
 ```
@@ -51,7 +69,7 @@ include/pipeline/    流程封装（调用算法并打印结果）
 include/utils/       CSV 读取
 src/                 对应实现
 tools/run_fit.py     读取 xlsx、调用 C++ 程序（linefit / planefit）
-tools/run_pipeline.py 端到端流水线：样本平均 + B 样条拟合，输出单个 Excel
+tools/run_pipeline.py 端到端流水线：样本平均 + B 样条拟合 + 平面拟合 + 坐标旋转，输出单个 Excel
 main.cpp             命令行入口
 data/                输入/输出数据目录（不纳入 git）
 ```
@@ -92,7 +110,20 @@ g++ -std=c++17 -g -Iinclude main.cpp src/core/*.cpp src/pipeline/*.cpp src/utils
     `data_only=False` 查看公式，用 Excel 打开会自动计算）；
   - `C1:C4` 为标签 `nx`、`ny`、`nz`、`d`，`D1:D4` 为对应数值：将 111 个
     `(X1, Y1, Z1)` 三维点送入 C++ `planefit`（SVD 正交平面拟合）得到单位法向量
-    `(nx, ny, nz)` 与平面偏移 `d`（`n·p + d = 0`），全精度写入。
+    `(nx, ny, nz)` 与平面偏移 `d`（`n·p + d = 0`），全精度写入；
+- 工作表 `坐标旋转`：`X0`、`Y0`、`Z0` 三列，111 行旋转后点坐标
+  - `X0/Y0/Z0` 每格为 Excel 公式：`=$F$1*'logo坐标'!C2+$G$1*'logo坐标'!D2+$H$1*'平面拟合'!B2`
+    （第 2 行；`Y0`、`Z0` 用 `$F$2/$G$2/$H$2` 与 `$F$3/$G$3/$H$3`），即
+    `p' = R·(X1, Y1, Z1)`，其中 `Z1` 取 `平面拟合!B` 的公式值；
+  - 右侧辅助块：`E1` 标签 `旋转矩阵 R`，`F1:H3` 为 C++ `rotate` 算出的 3×3 矩阵
+    （数值）；`E5` 标签 `旋转轴 k`，`F5:H5` 为 `kx,ky,kz`；`E6/F6` 为旋转角（度），
+    `E7/F7` 为旋转角（弧度）；
+  - `J`/`K` 列（`I` 列留空）：先旋转角（`J`）再俯仰角（`K`），即
+    `J1 = 旋转角`、`K1 = 俯仰角`，各 111 行 Excel 公式：
+    - `J2`：`=MOD(DEGREES(ATAN2(A2,-C2))+360,360)`（主值 `[0, 360)`）；
+    - `J3:J112`：`=J2+MOD(DEGREES(ATAN2(A3,-C3))-J2+180,360)-180`（按点序 ±180° 连续展开）；
+    - `K2:K112`：`=DEGREES(ASIN(B2/'平面拟合'!$A$113))`（`R` 取平均半径 `A113`）；
+  - 同样为公式、无缓存值，需用 Excel/WPS 打开或 `data_only=False` 查看。
 
 半径输入要求 `L0` 表含 `序号`、`X1`、`Y1`、`X2`、`Y2` 列，并与 `L1` 按 `序号`
 对齐校验（点数、序号集合必须一致，否则报错退出）。
@@ -123,6 +154,12 @@ least_squares.exe linefit  input.csv   # CSV 列: x,y
 least_squares.exe planefit input.csv   # CSV 列: x,y,z
 least_squares.exe planefit input.csv result.csv  # 可选：另写全精度结果 CSV
 # result.csv 列: nx,ny,nz,d,cx,cy,cz,sv1,sv2,sv3,sse（单行）
+least_squares.exe rotate points.csv result.csv out.csv [rotation.csv] [--radius R]
+# points.csv 列: x,y,z；result.csv 为上一步 planefit 结果（读 nx,ny,nz）
+# out.csv 列: x_rot,y_rot,z_rot,pitch_deg,rotation_deg,rotation_unwrapped_deg
+#   （旋转后坐标 + 球面俯仰角/旋转角主值/旋转角连续展开值，单位度）
+# rotation.csv 可选，单行 kx,ky,kz,angle_rad,angle_deg,r11..r33
+# --radius R 可选，球半径（> 0）；缺省取各旋转后点到原点距离的算术平均
 ```
 
 ## VS Code 一键运行/调试
